@@ -1,0 +1,17 @@
+*.log
+*.retry
+*.env
+.env*
+credentials/
+inventory
+inventory.ini
+inventory.yml
+inventory.yaml
+inventories/
+host_vars/
+group_vars/
+*.pem
+*.key
+*.bak
+__pycache__/
+.venv/

@@ -1,0 +1,26 @@
+# Managed by server-bootstrap
+{{ target_domain }} {
+    route {
+        handle {{ xhttp_path }}* {
+            reverse_proxy 127.0.0.1:{{ xhttp_port }} {
+                flush_interval -1
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-For {remote_host}
+            }
+        }
+        handle /{{ grpc_service_name }}* {
+            reverse_proxy h2c://127.0.0.1:{{ grpc_port }} {
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-For {remote_host}
+            }
+        }
+        handle /{{ panel_path }}* {
+            reverse_proxy 127.0.0.1:{{ xui_port }}
+        }
+        handle {
+            root * {{ site_root }}
+            encode zstd gzip
+            file_server
+        }
+    }
+}

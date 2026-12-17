@@ -1,0 +1,652 @@
+---
+- name: Collect bootstrap choices
+  hosts: localhost
+  gather_facts: false
+  vars_files: [defaults.yml]
+  tasks:
+    - name: Require a single target
+      ansible.builtin.assert:
+        that:
+          - groups['all'] | length == 1
+          - not ansible_check_mode
+    - name: Ask domain
+      ansible.builtin.pause:
+        prompt: 'Domain (empty preserves Caddyfile)'
+      register: domain_answer
+      when: domain is not defined and not (audit_only | bool)
+    - name: Resolve choices
+      ansible.builtin.set_fact:
+        chosen_domain: "{{ domain | default(domain_answer.user_input | default('')) | trim }}"
+        chosen_change: "{{ ssh_port is defined and not (audit_only | bool) }}"
+        chosen_port: "{{ ssh_port | default(ssh_default_port) | int }}"
+
+- name: Bootstrap Debian or Ubuntu
+  hosts: all
+  gather_facts: false
+  become: false
+  vars_files: [defaults.yml]
+  vars:
+    target_domain: "{{ hostvars['localhost'].chosen_domain }}"
+    target_port: "{{ hostvars['localhost'].chosen_port | int }}"
+    move_ssh: "{{ hostvars['localhost'].chosen_change | bool }}"
+    state_dir: /var/lib/server-bootstrap
+    caddy_path: /etc/caddy/Caddyfile
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - target_domain == '' or target_domain is match('^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$')
+          - target_port | int > 0 and target_port | int < 65536
+          - xui_listen == '127.0.0.1'
+          - xui_database == 'sqlite'
+          - ([xui_port | int, xhttp_port | int, grpc_port | int, 80, 443] | unique | length) == 5
+          - not move_ssh or target_port | int not in [xui_port | int, xhttp_port | int, grpc_port | int, 80, 443]
+          - xhttp_path is match('^/[A-Za-z0-9_-]+$')
+          - grpc_service_name is match('^[A-Za-z0-9_-]+$')
+          - site_root is match('^/var/www/[A-Za-z0-9_/-]+$')
+          - uwuray_update_interval_days | int > 0
+          - not (disable_ssh_password | bool)
+        fail_msg: Invalid parameters or unsupported SSH authentication change.
+    - name: Resolve OpenSSH alias on controller
+      ansible.builtin.command:
+        argv:
+          - ssh
+          - "-G"
+          - "{{ inventory_hostname }}"
+      delegate_to: localhost
+      become: false
+      register: ssh_effective
+      changed_when: false
+    - name: Resolve address and configured port for direct TCP probes
+      ansible.builtin.set_fact:
+        ssh_probe_host: "{{ ssh_effective.stdout | regex_findall('(?m)^hostname (.+)$') | first }}"
+        ssh_probe_port: "{{ ansible_port | default(ssh_effective.stdout | regex_findall('(?m)^port ([0-9]+)$') | first) | int }}"
+    - name: Probe configured SSH port
+      ansible.builtin.command:
+        argv: [ssh, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlPath=none', '-p', "{{ hostvars[inventory_hostname].ssh_probe_port }}", '{{ inventory_hostname }}', 'true']
+      delegate_to: localhost
+      become: false
+      register: primary_probe
+      changed_when: false
+      failed_when: false
+    - name: Probe fallback SSH port only if necessary
+      ansible.builtin.command:
+        argv: [ssh, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlPath=none', '-p', '{{ target_port }}', '{{ inventory_hostname }}', 'true']
+      delegate_to: localhost
+      become: false
+      register: fallback_probe
+      changed_when: false
+      failed_when: false
+      when: primary_probe.rc != 0 and ssh_probe_port | int != target_port | int
+    - name: Require authenticated SSH access
+      ansible.builtin.assert:
+        that: primary_probe.rc == 0 or fallback_probe.rc | default(1) == 0
+        fail_msg: No authenticated SSH connection. Check SSH config and key.
+    - name: Choose authenticated SSH port
+      ansible.builtin.set_fact:
+        ansible_port: "{{ ssh_probe_port if primary_probe.rc == 0 else target_port }}"
+    - name: Report resolved SSH endpoint
+      ansible.builtin.debug:
+        msg: "SSH alias={{ inventory_hostname }}; address={{ ssh_probe_host }}; port={{ ansible_port }}"
+    - name: Ensure Python exists (fresh hosts only)
+      ansible.builtin.raw: test -x /usr/bin/python3 || (apt-get update && apt-get install -y python3)
+      changed_when: false
+      when: not (audit_only | bool)
+    - name: Gather facts
+      ansible.builtin.setup:
+    - name: Check platform
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] in ['Debian', 'Ubuntu']
+          - ansible_facts['service_mgr'] == 'systemd'
+          - not (uwuray_enabled | bool) or ansible_facts['architecture'] == 'x86_64' or audit_only | bool
+    - name: Report requested configuration
+      ansible.builtin.debug:
+        msg: "OS={{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}; SSH={{ ansible_port }}; domain={{ target_domain | default('(preserve)', true) }}; panel={{ xui_listen }}:{{ xui_port }}; UwURay={{ uwuray_enabled }}; audit={{ audit_only }}"
+    - name: Inspect existing panel
+      ansible.builtin.stat:
+        path: /usr/local/x-ui/x-ui
+      register: panel_binary
+    - name: Inspect existing Caddyfile
+      ansible.builtin.stat:
+        path: '{{ caddy_path }}'
+        checksum_algorithm: sha256
+      register: original_caddy
+    - name: Identify unmodified packaged Caddyfile
+      ansible.builtin.shell: |
+        set -eu
+        expected=$(dpkg-query -W -f='${Conffiles}' caddy | awk '$1 == "/etc/caddy/Caddyfile" {print $2}')
+        test -n "$expected"
+        test "$(md5sum /etc/caddy/Caddyfile | cut -d ' ' -f1)" = "$expected"
+      register: stock_caddy
+      changed_when: false
+      failed_when: false
+      when: original_caddy.stat.exists
+    - name: Apply baseline
+      when: not (audit_only | bool)
+      block:
+        - name: Install base packages and update system
+          ansible.builtin.apt:
+            update_cache: true
+            name: "{{ (base_packages + ['kmod']) | unique }}"
+            state: present
+            lock_timeout: 120
+        - name: Upgrade installed packages
+          ansible.builtin.apt:
+            upgrade: safe
+            lock_timeout: 120
+          when: system_upgrade | bool
+        - name: Create private state directory
+          ansible.builtin.file:
+            path: '{{ state_dir }}'
+            state: directory
+            mode: '0700'
+        - name: Inspect existing UFW rules including inactive firewall
+          ansible.builtin.command: ufw show added
+          environment: {LC_ALL: C}
+          register: ufw_added
+          changed_when: false
+          when: ufw_enabled | bool
+        - name: Preserve SSH and web access before enabling firewall
+          ansible.builtin.command: 'ufw allow {{ item }}'
+          loop: "{{ ([ansible_port | string, '80', ('443' if http3_enabled | bool else '443/tcp')] + ([target_port | string] if move_ssh else []) + (ufw_extra_ports | map('string') | list) + (ufw_extra_tcp_ports | map('string') | map('regex_replace', '$', '/tcp') | list) + (ufw_extra_udp_ports | map('string') | map('regex_replace', '$', '/udp') | list)) | unique }}"
+          register: firewall_rule
+          changed_when: "'Skipping' not in firewall_rule.stdout"
+          environment: {LC_ALL: C}
+          when:
+            - ufw_enabled | bool
+            - ('ufw allow ' + item.split('/')[0]) not in ufw_added.stdout_lines
+        - name: Inspect UFW state
+          ansible.builtin.command: ufw status
+          environment: {LC_ALL: C}
+          register: ufw_state
+          changed_when: false
+          when: ufw_enabled | bool
+        - name: Enable UFW only when inactive
+          ansible.builtin.command: ufw --force enable
+          when: "ufw_enabled | bool and 'Status: active' not in ufw_state.stdout"
+        - name: Inspect SSH socket activation
+          ansible.builtin.command: systemctl is-active ssh.socket
+          register: ssh_socket
+          changed_when: false
+          failed_when: false
+        - name: Change SSH safely (stage new listener)
+          when: move_ssh and ansible_port | int != target_port | int
+          block:
+            - name: Validate migration connection
+              ansible.builtin.assert:
+                that:
+                  - ansible_port | int == ssh_probe_port | int
+                  - not (ufw_enabled | bool) or ansible_port | int not in ((ufw_extra_ports + ufw_extra_tcp_ports + ufw_extra_udp_ports) | map('int') | list)
+                fail_msg: Configure the controller SSH alias to the currently working port before migration.
+            - name: Check socket service preserves established sessions
+              ansible.builtin.command: systemctl show ssh.service -p KillMode --value
+              register: ssh_killmode
+              changed_when: false
+              when: ssh_socket.stdout == 'active'
+            - name: Require safe socket migration prerequisites
+              ansible.builtin.assert:
+                that: ssh_killmode.stdout == 'process'
+                fail_msg: Socket migration requires ssh.service KillMode=process to preserve sessions.
+              when: ssh_socket.stdout == 'active'
+            - name: Save original SSH configuration before staging socket migration
+              ansible.builtin.copy:
+                remote_src: true
+                src: /etc/ssh/sshd_config
+                dest: '{{ state_dir }}/sshd-original.conf'
+                mode: '0600'
+              when: ssh_socket.stdout == 'active'
+            - name: Arm socket staging rollback
+              ansible.builtin.command:
+                argv: [systemd-run, '--unit=server-bootstrap-ssh-stage-rollback', '--on-active=180s', /bin/sh, '-ec', 'cp {{ state_dir }}/sshd-original.conf /etc/ssh/sshd_config; systemctl daemon-reload; systemctl stop ssh.service; systemctl restart ssh.socket']
+              when: ssh_socket.stdout == 'active'
+            - name: Add new SSH listener while retaining old port
+              ansible.builtin.blockinfile:
+                path: /etc/ssh/sshd_config
+                insertbefore: BOF
+                marker: '# {mark} SERVER BOOTSTRAP SSH'
+                block: |
+                  Port {{ ansible_port }}
+                  Port {{ target_port }}
+                backup: true
+                validate: /usr/sbin/sshd -t -f %s
+            - name: Reload SSH
+              ansible.builtin.systemd:
+                name: ssh
+                state: reloaded
+              when: ssh_socket.stdout != 'active'
+            - name: Apply generated socket listeners independently of SSH session
+              ansible.builtin.command:
+                argv: [systemd-run, '--wait', '--collect', /bin/sh, '-ec', 'systemctl daemon-reload; systemctl stop ssh.service; systemctl restart ssh.socket']
+              when: ssh_socket.stdout == 'active'
+            - name: Verify authenticated access on new port
+              ansible.builtin.command:
+                argv: [ssh, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ControlPath=none', '-p', '{{ target_port }}', '{{ inventory_hostname }}', 'true']
+              delegate_to: localhost
+              become: false
+              register: staged_ssh_probe
+              retries: 5
+              delay: 2
+              until: staged_ssh_probe.rc == 0
+              changed_when: false
+            - name: Cancel socket staging rollback after verification
+              ansible.builtin.systemd:
+                name: server-bootstrap-ssh-stage-rollback.timer
+                state: stopped
+              when: ssh_socket.stdout == 'active'
+            - name: Remember old SSH port
+              ansible.builtin.set_fact:
+                previous_ssh_port: '{{ ansible_port | int }}'
+            - name: Report staged migration
+              ansible.builtin.debug:
+                msg: New port verified; old port retained until final migration step.
+        - name: Inspect root vimrc
+          ansible.builtin.stat:
+            path: /root/.vimrc
+          register: vimrc_stat
+        - name: Install vimrc only if empty or explicitly forced
+          ansible.builtin.copy:
+            src: '{{ vimrc_src }}'
+            dest: /root/.vimrc
+            mode: '0600'
+            backup: true
+          when: force_vimrc | bool or not vimrc_stat.stat.exists or vimrc_stat.stat.size | default(0) == 0
+        - name: Load BBR module
+          ansible.builtin.command: modprobe tcp_bbr
+          changed_when: false
+          when: bbr_enabled | bool
+        - name: Persist BBR and fq
+          ansible.builtin.copy:
+            dest: /etc/sysctl.d/90-server-bootstrap-bbr.conf
+            mode: '0644'
+            content: |
+              net.core.default_qdisc = fq
+              net.ipv4.tcp_congestion_control = bbr
+          when: bbr_enabled | bool
+        - name: Apply BBR settings
+          ansible.builtin.command: sysctl -p /etc/sysctl.d/90-server-bootstrap-bbr.conf
+          changed_when: false
+          when: bbr_enabled | bool
+        - name: Install new panel only
+          when: not panel_binary.stat.exists
+          block:
+            - name: Check for existing database
+              ansible.builtin.stat:
+                path: /etc/x-ui/x-ui.db
+              register: old_db
+            - ansible.builtin.assert:
+                that: not old_db.stat.exists
+                fail_msg: Existing database without panel binary; refusing installation.
+            - name: Download official installer
+              ansible.builtin.get_url:
+                url: https://raw.githubusercontent.com/MHSanaei/3x-ui/main/install.sh
+                dest: '{{ state_dir }}/install-xui.sh'
+                mode: '0700'
+            - name: Install stable SQLite panel without certificates
+              ansible.builtin.command:
+                argv: "{{ ['bash', state_dir + '/install-xui.sh'] + ([] if xui_version == 'latest' else [xui_version]) }}"
+              environment:
+                XUI_NONINTERACTIVE: '1'
+                XUI_DB_TYPE: sqlite
+                XUI_SSL_MODE: none
+                XUI_PANEL_PORT: '{{ xui_port }}'
+                XUI_USERNAME: '{{ xui_username }}'
+                XUI_PASSWORD: '{{ xui_password }}'
+                XUI_WEB_BASE_PATH: '{{ xui_web_path }}'
+              no_log: true
+            - name: Bind new panel to loopback
+              ansible.builtin.command: /usr/local/x-ui/x-ui setting -listenIP 127.0.0.1
+            - name: Disable subscription server on fresh SQLite panel
+              ansible.builtin.shell: |
+                set -eu
+                systemctl stop x-ui
+                trap 'systemctl start x-ui' EXIT
+                python3 - <<'PYSQL'
+                import sqlite3
+                with sqlite3.connect('/etc/x-ui/x-ui.db') as db:
+                    rows = db.execute("SELECT id FROM settings WHERE key = 'subEnable'").fetchall()
+                    if len(rows) > 1:
+                        raise RuntimeError('Duplicate subEnable settings')
+                    if rows:
+                        db.execute("UPDATE settings SET value = 'false' WHERE key = 'subEnable'")
+                    else:
+                        db.execute("INSERT INTO settings (key, value) VALUES ('subEnable', 'false')")
+                PYSQL
+              when: disable_new_panel_subscriptions | bool
+            - name: Restart new panel
+              ansible.builtin.systemd:
+                name: x-ui
+                state: restarted
+                enabled: true
+            - name: Verify panel listener
+              ansible.builtin.wait_for:
+                host: 127.0.0.1
+                port: '{{ xui_port }}'
+                timeout: 30
+        - name: Install UwURay updater
+          when: uwuray_enabled | bool
+          block:
+            - ansible.builtin.copy:
+                src: '{{ uwuray_script_src }}'
+                dest: '{{ uwuray_script_dest }}'
+                mode: '0700'
+                validate: /bin/bash -n %s
+            - name: Apply latest UwURay
+              ansible.builtin.command: '{{ uwuray_script_dest }} --apply'
+              register: uwu_result
+              changed_when: "'Update successful:' in uwu_result.stdout"
+            - ansible.builtin.debug:
+                var: uwu_result.stdout_lines
+        - name: Configure updater service and timer
+          when: uwuray_enabled | bool and uwuray_auto_update | bool
+          block:
+            - ansible.builtin.copy:
+                dest: /etc/systemd/system/server-bootstrap-uwuray.service
+                mode: '0644'
+                content: |
+                  [Unit]
+                  Description=Update UwURay
+                  After=network-online.target x-ui.service
+                  [Service]
+                  Type=oneshot
+                  ExecStart={{ uwuray_script_dest }} --apply
+            - ansible.builtin.copy:
+                dest: /etc/systemd/system/server-bootstrap-uwuray.timer
+                mode: '0644'
+                content: |
+                  [Unit]
+                  Description=Periodic UwURay update
+                  [Timer]
+                  OnBootSec={{ uwuray_update_interval_days }}d
+                  OnUnitActiveSec={{ uwuray_update_interval_days }}d
+                  RandomizedDelaySec={{ uwuray_update_random_delay }}
+                  [Install]
+                  WantedBy=timers.target
+              register: timer_config
+            - ansible.builtin.systemd:
+                name: server-bootstrap-uwuray.timer
+                daemon_reload: true
+                enabled: true
+                state: "{{ 'restarted' if timer_config.changed else 'started' }}"
+        - name: Check managed timer when disabled
+          ansible.builtin.stat:
+            path: /etc/systemd/system/server-bootstrap-uwuray.timer
+          register: timer_stat
+        - ansible.builtin.systemd:
+            name: server-bootstrap-uwuray.timer
+            enabled: false
+            state: stopped
+          when: timer_stat.stat.exists and not (uwuray_enabled | bool and uwuray_auto_update | bool)
+        - name: Install official Caddy repository key
+          ansible.builtin.get_url:
+            url: https://dl.cloudsmith.io/public/caddy/stable/gpg.key
+            dest: /usr/share/keyrings/caddy-bootstrap.asc
+            mode: '0644'
+        - name: Add Caddy repository if no existing Cloudsmith entry
+          ansible.builtin.shell: grep -Rqs 'dl.cloudsmith.io/public/caddy/stable' /etc/apt/sources.list /etc/apt/sources.list.d
+          register: caddy_repo
+          changed_when: false
+          failed_when: caddy_repo.rc not in [0, 1, 2]
+        - name: Install Caddy DEB822 repository
+          ansible.builtin.copy:
+            dest: /etc/apt/sources.list.d/caddy-bootstrap.sources
+            mode: '0644'
+            content: |
+              Types: deb
+              URIs: https://dl.cloudsmith.io/public/caddy/stable/deb/debian
+              Suites: any-version
+              Components: main
+              Signed-By: /usr/share/keyrings/caddy-bootstrap.asc
+          when: caddy_repo.rc != 0
+        - name: Install or upgrade Caddy to latest stable
+          ansible.builtin.apt:
+            name: caddy
+            state: latest
+            update_cache: true
+            lock_timeout: 120
+        - name: Create website directory
+          ansible.builtin.file:
+            path: '{{ site_root }}'
+            state: directory
+            mode: '0755'
+        - name: Install placeholder without overwriting existing index
+          ansible.builtin.copy:
+            src: '{{ site_index_src }}'
+            dest: '{{ site_root }}/index.html'
+            mode: '0644'
+            force: '{{ force_site_index | bool }}'
+            backup: true
+    - name: Read current panel settings
+      ansible.builtin.command: /usr/local/x-ui/x-ui setting -show true
+      register: panel_settings
+      changed_when: false
+      failed_when: false
+      no_log: true
+    - name: Extract actual panel path and port
+      ansible.builtin.set_fact:
+        panel_path: "{{ (panel_settings.stdout | regex_findall('(?m)^webBasePath: *(.*)$') | first | default('')) | trim | regex_replace('^/+|/+$', '') }}"
+        panel_actual_port: "{{ panel_settings.stdout | regex_findall('(?m)^port: *([0-9]+)$') | first | default('') }}"
+    - name: Read last managed Caddy checksum
+      ansible.builtin.slurp:
+        src: '{{ state_dir }}/caddy.sha256'
+      register: caddy_stamp
+      failed_when: false
+    - name: Determine whether Caddyfile may be replaced
+      ansible.builtin.set_fact:
+        manage_caddy: "{{ not (audit_only | bool) and target_domain != '' and (force_caddyfile | bool or not original_caddy.stat.exists or stock_caddy.rc | default(1) == 0 or (original_caddy.stat.checksum | default('missing') == (caddy_stamp.content | default('') | b64decode | trim))) }}"
+    - name: Report Caddy decision
+      ansible.builtin.debug:
+        msg: "{{ 'Generate managed Caddyfile' if manage_caddy else ('Preserve existing Caddyfile' if original_caddy.stat.exists else 'No original Caddyfile') }}"
+    - name: Generate and validate Caddyfile
+      when: manage_caddy | bool
+      block:
+        - ansible.builtin.assert:
+            that:
+              - panel_path is match('^[A-Za-z0-9_-]+$')
+              - panel_actual_port | int == xui_port | int
+        - name: Verify panel is actually bound to loopback
+          ansible.builtin.shell: |
+            set -eu
+            ss -H -ltn 'sport = :{{ xui_port | int }}' | awk '$4 != "127.0.0.1:{{ xui_port | int }}" {bad=1} END {exit (NR==0 || bad)}'
+          changed_when: false
+        - name: Write validated managed configuration
+          ansible.builtin.template:
+            src: Caddyfile.j2
+            dest: '{{ caddy_path }}'
+            mode: '0644'
+            backup: true
+            validate: /usr/bin/caddy validate --adapter caddyfile --config %s
+          register: caddy_write
+        - name: Reload with rollback on failure
+          block:
+            - ansible.builtin.systemd:
+                name: caddy
+                state: "{{ 'reloaded' if caddy_write.changed else 'started' }}"
+                enabled: true
+          rescue:
+            - ansible.builtin.copy:
+                remote_src: true
+                src: '{{ caddy_write.backup_file }}'
+                dest: '{{ caddy_path }}'
+              when: caddy_write.backup_file is defined
+            - ansible.builtin.systemd:
+                name: caddy
+                state: restarted
+              when: caddy_write.backup_file is defined
+            - ansible.builtin.fail:
+                msg: Caddy reload failed; previous file restored if available.
+        - ansible.builtin.stat:
+            path: '{{ caddy_path }}'
+            checksum_algorithm: sha256
+          register: managed_caddy_stat
+        - ansible.builtin.copy:
+            dest: '{{ state_dir }}/caddy.sha256'
+            content: '{{ managed_caddy_stat.stat.checksum }}'
+            mode: '0600'
+    - name: Check local panel HTTP login page
+      ansible.builtin.uri:
+        url: 'http://127.0.0.1:{{ panel_actual_port }}/{{ panel_path }}/'
+        return_content: true
+        status_code: 200
+        use_proxy: false
+      register: panel_http
+      failed_when: false
+      no_log: true
+      when: panel_path | length > 0 and panel_actual_port | int > 0
+    - name: Report local panel HTTP status
+      ansible.builtin.debug:
+        msg: 'Panel HTTP status: {{ panel_http.status | default("unknown") }}'
+    - name: Require fresh panel HTTP success
+      ansible.builtin.assert:
+        that: panel_http.status | default(0) == 200
+      when: not (audit_only | bool) and not panel_binary.stat.exists
+    - name: Test actual updater service on demand
+      ansible.builtin.systemd:
+        name: server-bootstrap-uwuray.service
+        state: started
+      when: not (audit_only | bool) and test_updater_service | bool and uwuray_enabled | bool and uwuray_auto_update | bool
+    - name: Inspect updater timer and service
+      ansible.builtin.shell: |
+        systemctl list-timers --all server-bootstrap-uwuray.timer --no-pager
+        if [ "$(systemctl show server-bootstrap-uwuray.service -p LoadState --value)" = loaded ]; then
+          if [ -n "$(systemctl show server-bootstrap-uwuray.service -p ExecMainStartTimestamp --value)" ]; then
+            systemctl show server-bootstrap-uwuray.service -p Result -p ExecMainStatus -p ExecMainStartTimestamp
+          else
+            echo 'Updater service: configured, no recorded execution'
+          fi
+        else
+          echo 'Updater service: not configured'
+        fi
+      register: updater_status
+      changed_when: false
+      failed_when: false
+    - ansible.builtin.debug:
+        var: updater_status.stdout_lines
+    - name: Inspect Caddy routes (adapted configuration)
+      ansible.builtin.command: caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile
+      register: adapted
+      changed_when: false
+      failed_when: false
+    - name: Report route presence
+      ansible.builtin.debug:
+        msg:
+          - "Caddy adaptation successful: {{ adapted.rc == 0 }}"
+          - "XHTTP path present: {{ ((xhttp_path + '*') in adapted.stdout or (xhttp_path + '/*') in adapted.stdout) if adapted.rc == 0 else 'unknown (Caddy unavailable or invalid)' }}"
+          - "gRPC path present: {{ (( '/' + grpc_service_name + '*') in adapted.stdout or ('/' + grpc_service_name + '/*') in adapted.stdout) if adapted.rc == 0 else 'unknown (Caddy unavailable or invalid)' }}"
+          - "Panel path={{ panel_path }}; port={{ panel_actual_port }}"
+    - name: Inspect listening ports and BBR
+      ansible.builtin.shell: |
+        ss -ltnup
+        sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+        systemctl is-active caddy x-ui || true
+        if command -v ufw >/dev/null; then ufw status; fi
+      register: diagnostics
+      changed_when: false
+    - ansible.builtin.debug:
+        var: diagnostics.stdout_lines
+    - name: Read installation credentials (may be stale on existing panels)
+      ansible.builtin.slurp:
+        src: /etc/x-ui/install-result.env
+      register: credentials
+      failed_when: false
+      no_log: true
+      when: not (audit_only | bool)
+    - name: Save and display credentials
+      when: not (audit_only | bool) and credentials.content is defined
+      block:
+        - ansible.builtin.set_fact:
+            credential_text: "{{ credentials.content | b64decode }}\n# Original installation credentials; may be stale if changed manually.\n# Proposed reverse proxy URL (verify HTTPS): {{ ('https://' + target_domain + '/' + panel_path + '/') if target_domain and panel_path else 'not configured' }}\n"
+          no_log: true
+        - ansible.builtin.file:
+            path: '{{ local_credentials_dir | expanduser }}'
+            state: directory
+            mode: '0700'
+          delegate_to: localhost
+          become: false
+          when: save_panel_credentials | bool
+        - ansible.builtin.copy:
+            dest: '{{ local_credentials_dir | expanduser }}/{{ inventory_hostname | regex_replace("[^A-Za-z0-9_.-]", "_") }}.env'
+            content: '{{ credential_text }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+          no_log: true
+          when: save_panel_credentials | bool
+        - ansible.builtin.debug:
+            msg: '{{ credential_text }}'
+          when: show_panel_credentials | bool
+    - name: Finalize staged SSH migration
+      when: not (audit_only | bool) and previous_ssh_port is defined
+      block:
+        - name: Save dual-listener SSH configuration
+          ansible.builtin.copy:
+            remote_src: true
+            src: /etc/ssh/sshd_config
+            dest: '{{ state_dir }}/sshd-dual.conf'
+            mode: '0600'
+        - name: Arm independent SSH rollback timer
+          ansible.builtin.command:
+            argv: [systemd-run, '--unit=server-bootstrap-ssh-rollback', '--on-active=180s', /bin/sh, '-c', "cp {{ state_dir }}/sshd-dual.conf /etc/ssh/sshd_config && {{ 'systemctl daemon-reload && systemctl stop ssh.service && systemctl restart ssh.socket' if ssh_socket.stdout == 'active' else 'systemctl reload ssh' }}"]
+        - name: Remove old SSH port from main configuration
+          ansible.builtin.replace:
+            path: /etc/ssh/sshd_config
+            regexp: '(?im)^[ \t]*Port[ \t]+{{ previous_ssh_port }}[ \t]*(?:#.*)?\n'
+            replace: ''
+            validate: /usr/sbin/sshd -t -f %s
+        - name: Check effective SSH ports before reload
+          ansible.builtin.shell: >-
+            /usr/sbin/sshd -T | awk '$1 == "port" {print $2}'
+          register: final_ssh_ports
+          changed_when: false
+        - ansible.builtin.assert:
+            that:
+              - target_port | string in final_ssh_ports.stdout_lines
+              - previous_ssh_port | string not in final_ssh_ports.stdout_lines
+            fail_msg: Old port remains in included SSH configuration; rollback will restore dual listeners.
+        - name: Reload SSH with final configuration
+          ansible.builtin.systemd:
+            name: ssh
+            state: reloaded
+          when: ssh_socket.stdout != 'active'
+        - name: Apply final socket listeners independently of SSH session
+          ansible.builtin.command:
+            argv: [systemd-run, '--wait', '--collect', /bin/sh, '-ec', 'systemctl daemon-reload; systemctl stop ssh.service; systemctl restart ssh.socket']
+          when: ssh_socket.stdout == 'active'
+        - name: Verify new SSH connection after closing old listener
+          ansible.builtin.command:
+            argv: [ssh, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlPath=none', '-p', '{{ target_port }}', '{{ inventory_hostname }}', 'true']
+          delegate_to: localhost
+          become: false
+          register: final_ssh_probe
+          retries: 5
+          delay: 2
+          until: final_ssh_probe.rc == 0
+          changed_when: false
+        - name: Switch Ansible to verified port
+          ansible.builtin.set_fact:
+            ansible_port: '{{ target_port | int }}'
+        - name: Verify Ansible connection
+          ansible.builtin.ping:
+        - name: Verify old SSH listener is closed before committing migration
+          ansible.builtin.command: "ss -H -ltn 'sport = :{{ previous_ssh_port }}'"
+          register: old_listener
+          changed_when: false
+          failed_when: old_listener.rc != 0 or old_listener.stdout | trim != ''
+        - name: Cancel rollback after successful migration
+          ansible.builtin.systemd:
+            name: server-bootstrap-ssh-rollback.timer
+            state: stopped
+        - name: Remove old generic UFW allow rules
+          ansible.builtin.command: 'ufw --force delete allow {{ previous_ssh_port }}{{ item }}'
+          loop: ['', '/tcp', '/udp']
+          register: old_ufw_rule
+          changed_when: "'Rule deleted' in old_ufw_rule.stdout"
+          when: ufw_enabled | bool
+        - ansible.builtin.debug:
+            msg: 'SSH migrated to {{ target_port }}. Update controller SSH config. Review any custom UFW rules for the old port.'
+    - name: Reboot only if explicitly requested and required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+    - ansible.builtin.reboot:
+      when: not (audit_only | bool) and allow_reboot | bool and reboot_required.stat.exists
